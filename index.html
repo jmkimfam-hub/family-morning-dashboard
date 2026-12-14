@@ -798,7 +798,7 @@ body{
         <label for="setSheetUrl">구글 시트</label>
         <input type="text" id="setSheetUrl" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://script.google.com/macros/s/.../exec">
       </div>
-      <p class="set-note">웹 앱 주소를 넣으면 하루 기록과 도장이 구글 시트에도 쌓여요. 비워 두면 패드에만 저장됩니다.</p>
+      <p class="set-note">웹 앱 주소를 넣으면 하루 기록·도장이 구글 시트에도 쌓이고, 폰(피클 미니앱)과 할 일·체크·도장이 함께 맞춰져요. 패드 화면이 기준이 되고, 폰에서 바꾼 내용은 바뀐 시각이 더 새로울 때만 받아요. 비워 두면 패드에만 저장됩니다.</p>
     </div>
     <div class="modal-actions">
       <button class="btn danger" id="resetBtn" type="button">기본값으로</button>
@@ -1495,6 +1495,466 @@ function postSheet(kidId){
   } catch(e){ /* 전송이 안 돼도 패드 기록은 그대로 */ }
 }
 
+/* ============================================================
+   구글 시트 양방향 동기화 (패드 ↔ 폰 피클 미니앱)
+   ------------------------------------------------------------
+   규칙 — 패드의 로컬 데이터가 언제나 '정본(마스터)'이다.
+   1) 이 버전이 시트와 처음 통신할 때, 패드의 settings/checks/stamps/history 를
+      통째로 시트에 올려 시트를 '패드 기준'으로 맞춘다. (마스터 시딩)
+   2) 그 뒤에는 시트의 수정시각이 '마스터 시딩 시각보다 더 새로운' 경우,
+      즉 폰(미니앱)에서 정말로 바꾼 것이 확실할 때만 화면에 반영한다.
+   3) 시트 값이 비었거나(null·빈 객체·빈 배열), 형식이 깨졌거나, 더 과거면
+      절대 로컬을 건드리지 않는다. 어떤 오류가 나도 로컬은 그대로 둔다.
+   4) 동기화 전 원본은 wdash.backup.pre_sync_v1 에 1회 복제해 두고 지우지 않는다.
+      (원격 반영 직전 스냅샷은 wdash.backup.before_apply_v1 에 최근 3개 보관)
+   ============================================================ */
+var Sync = (function(){
+  var SECTIONS = ['settings', 'checks', 'stamps', 'history'];
+  var META_KEY   = 'wdash.syncmeta.v1';
+  var SEED_KEY   = 'wdash.syncseed.v1';
+  var PEND_KEY   = 'wdash.syncpending.v1';
+  var BACKUP_KEY = 'wdash.backup.pre_sync_v1';
+  var SNAP_KEY   = 'wdash.backup.before_apply_v1';
+  var LOCAL_KEYS = [KEY.settings, KEY.checks, KEY.stamps, KEY.history, KEY.sheetUrl, KEY.pin];
+  var PULL_MS = 25000;
+
+  var clockOffset = 0;
+  var lastIssued = 0;
+  var booted = false;
+  var busy = false;
+  var seeding = false;
+  var legacy = false;
+  var lastLocalMs = 0;
+  var lastPullMs = 0;
+
+  /* ---------- 작은 도우미 ---------- */
+  function nowIso(){
+    var ms = Date.now() + clockOffset;
+    if (ms <= lastIssued) ms = lastIssued + 1;
+    lastIssued = ms;
+    return new Date(ms).toISOString();
+  }
+  function parseMs(v){ var t = Date.parse(String(v || '')); return isNaN(t) ? 0 : t; }
+  function readJson(key){ try { var raw = store.get(key); return raw ? JSON.parse(raw) : null; } catch(e){ return null; } }
+  function writeJson(key, obj){ try { store.set(key, JSON.stringify(obj)); } catch(e){} }
+  function copy(x){ try { return JSON.parse(JSON.stringify(x)); } catch(e){ return null; } }
+
+  function sheetUrl(){
+    var u = String(state.sheetUrl || store.get(KEY.sheetUrl) || '').trim();
+    return /^https?:\/\/\S+$/i.test(u) ? u : '';
+  }
+
+  /* ---------- 백업 ---------- */
+  function backupPreSync(){
+    if (store.get(BACKUP_KEY)) return;          /* 이미 떠 둔 원본은 덮어쓰지 않는다 */
+    var snap = { takenAt: new Date().toISOString(), note: '동기화 기능 첫 실행 전 패드 원본', keys: {} };
+    for (var i = 0; i < LOCAL_KEYS.length; i++){
+      var v = store.get(LOCAL_KEYS[i]);
+      if (v !== null && v !== undefined) snap.keys[LOCAL_KEYS[i]] = v;
+    }
+    writeJson(BACKUP_KEY, snap);
+  }
+
+  function snapshotBeforeApply(){
+    var list = readJson(SNAP_KEY);
+    if (!Array.isArray(list)) list = [];
+    var snap = { takenAt: new Date().toISOString(), keys: {} };
+    for (var i = 0; i < LOCAL_KEYS.length; i++){
+      var v = store.get(LOCAL_KEYS[i]);
+      if (v !== null && v !== undefined) snap.keys[LOCAL_KEYS[i]] = v;
+    }
+    list.push(snap);
+    while (list.length > 3) list.shift();
+    writeJson(SNAP_KEY, list);
+  }
+
+  /* ---------- 로컬 값 (정본) ---------- */
+  function localOf(name){
+    if (name === 'settings'){
+      var out = {};
+      state.kids.forEach(function(k){
+        out[k.id] = { time: k.time, morning: k.morning.slice(), evening: k.evening.slice() };
+      });
+      return out;
+    }
+    if (name === 'checks') return { date: dayKey(), data: copy(state.checks) || {} };
+    if (name === 'stamps') return copy(state.stamps) || {};
+    if (name === 'history') return compactHistory(copy(state.history) || {});
+    return null;
+  }
+
+  /* 시트로 보낼 기록은 최근 14일만 체크 상세를 남기고 나머지는 요약만 보낸다(용량 절약). */
+  function compactHistory(h){
+    var cutoff = new Date(Date.now() + clockOffset - 14 * 86400000);
+    var cut = cutoff.getUTCFullYear() + '-' + pad2(cutoff.getUTCMonth() + 1) + '-' + pad2(cutoff.getUTCDate());
+    Object.keys(h).forEach(function(dk){
+      if (dk >= cut || !h[dk] || typeof h[dk] !== 'object') return;
+      Object.keys(h[dk]).forEach(function(kid){
+        var r = h[dk][kid];
+        if (r && typeof r === 'object'){ delete r.morning; delete r.evening; }
+      });
+    });
+    return h;
+  }
+
+  /* ---------- 원격 값 검증 (빈 값·깨진 값은 절대 통과시키지 않는다) ---------- */
+  function validSettings(d){
+    if (!d || typeof d !== 'object' || Array.isArray(d)) return null;
+    var out = {}, any = false;
+    DEFAULT_KIDS.forEach(function(base){
+      var s = d[base.id];
+      if (!s || typeof s !== 'object') return;
+      var m = validTasks(s.morning, MORNING_MIN, MORNING_MAX);
+      var e = validTasks(s.evening, EVENING_MIN, EVENING_MAX);
+      if (!m) return;
+      out[base.id] = {
+        time: (typeof s.time === 'string' && /^\d{2}:\d{2}$/.test(s.time)) ? s.time : base.time,
+        morning: m,
+        evening: e || base.evening.slice()
+      };
+      any = true;
+    });
+    return any ? out : null;
+  }
+
+  function validChecks(d){
+    if (!d || typeof d !== 'object' || Array.isArray(d)) return null;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(d.date || ''))) return null;
+    if (!d.data || typeof d.data !== 'object' || Array.isArray(d.data)) return null;
+    return d;
+  }
+
+  function validStamps(d){
+    if (!d || typeof d !== 'object' || Array.isArray(d)) return null;
+    var any = false;
+    DEFAULT_KIDS.forEach(function(base){
+      var s = d[base.id];
+      if (s && typeof s === 'object' && Array.isArray(s.slots)) any = true;
+    });
+    return any ? d : null;
+  }
+
+  function validHistory(d){
+    if (!d || typeof d !== 'object' || Array.isArray(d)) return null;
+    var keys = Object.keys(d), any = false;
+    for (var i = 0; i < keys.length; i++){
+      if (/^\d{4}-\d{2}-\d{2}$/.test(keys[i])){ any = true; break; }
+    }
+    return any ? d : null;
+  }
+
+  function validate(name, d){
+    try {
+      if (name === 'settings') return validSettings(d);
+      if (name === 'checks') return validChecks(d);
+      if (name === 'stamps') return validStamps(d);
+      if (name === 'history') return validHistory(d);
+    } catch(e){}
+    return null;
+  }
+
+  /* ---------- 원격 값 반영 (검증을 통과한 값만) ---------- */
+  function applySection(name){
+    return function(data){
+      try {
+        if (name === 'settings'){
+          var sets = validSettings(data);
+          if (!sets) return false;
+          writeJson(KEY.settings, sets);
+          state.kids = loadSettings();
+          state.kids.forEach(function(k){ ensureChecks(k); });
+          saveChecks();
+          return true;
+        }
+        if (name === 'checks'){
+          if (String(data.date) !== dayKey()) return false;   /* 오늘 것이 아니면 건드리지 않음 */
+          var safe = { date: data.date, data: {} };
+          state.kids.forEach(function(k){
+            var c = (data.data && data.data[k.id]) || {};
+            safe.data[k.id] = {
+              morning: resizeChecks(c.morning, k.morning.length),
+              evening: resizeChecks(c.evening, k.evening.length)
+            };
+          });
+          writeJson(KEY.checks, safe);
+          state.checks = loadChecks();
+          return true;
+        }
+        if (name === 'stamps'){
+          var sts = validStamps(data);
+          if (!sts) return false;
+          writeJson(KEY.stamps, sts);
+          loadStamps();
+          return true;
+        }
+        if (name === 'history'){
+          var hs = validHistory(data);
+          if (!hs) return false;
+          /* 날짜가 겹치면 패드 기록을 남기고, 폰에만 있는 날만 더한다. */
+          var changed = false;
+          Object.keys(hs).forEach(function(dk){
+            if (/^\d{4}-\d{2}-\d{2}$/.test(dk) && !state.history[dk]){ state.history[dk] = hs[dk]; changed = true; }
+          });
+          if (changed){ pruneHistory(); saveHistory(); }
+          return true;
+        }
+      } catch(e){ /* 하나라도 실패하면 그 섹션은 그대로 둔다 */ }
+      return false;
+    };
+  }
+
+  function rerender(){
+    try {
+      renderTabs();
+      renderKid();
+      updateBadges();
+      lastFoot = '';
+      updateFoot(kstNow());
+      if (!$('histModal').hidden){ renderHistKidTabs(); renderHistViewTabs(); renderHistBody(); }
+    } catch(e){}
+  }
+
+  /* ---------- 통신 ---------- */
+  function requestState(cb){
+    var u = sheetUrl();
+    if (!u){ cb(null); return; }
+    var addr = u + (u.indexOf('?') >= 0 ? '&' : '?') + 'action=state';
+    var finished = false;
+    function once(o){
+      if (finished) return;
+      finished = true;
+      busy = false;
+      cb(o);
+    }
+    busy = true;
+    setTimeout(function(){ once(null); }, 15000);
+
+    if (typeof fetch === 'function'){
+      try {
+        fetch(addr, { method: 'GET', mode: 'cors', cache: 'no-store', credentials: 'omit' })
+          .then(function(r){ if (!r || !r.ok) throw new Error('http'); return r.text(); })
+          .then(function(t){ var o = null; try { o = JSON.parse(t); } catch(e){ o = null; } if (o) once(o); else jsonp(addr, once); })
+          .catch(function(){ jsonp(addr, once); });
+        return;
+      } catch(e){ /* 아래 JSONP 로 */ }
+    }
+    jsonp(addr, once);
+  }
+
+  function jsonp(addr, cb){
+    try {
+      var name = '__wdashSync' + Math.floor(Math.random() * 1000000);
+      var s = document.createElement('script');
+      var done = false;
+      window[name] = function(o){ done = true; try { delete window[name]; } catch(e){} if (s.parentNode) s.parentNode.removeChild(s); cb(o || null); };
+      s.onerror = function(){ if (!done){ done = true; if (s.parentNode) s.parentNode.removeChild(s); cb(null); } };
+      s.src = addr + '&callback=' + name;
+      (document.head || document.documentElement).appendChild(s);
+    } catch(e){ cb(null); }
+  }
+
+  function post(body, cb){
+    var u = sheetUrl();
+    if (!u || typeof fetch !== 'function'){ if (cb) cb(false); return; }
+    try {
+      fetch(u, {
+        method: 'POST', mode: 'cors', cache: 'no-store', credentials: 'omit',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify(body)
+      }).then(function(r){ return r.text(); })
+        .then(function(t){ var o = null; try { o = JSON.parse(t); } catch(e){ o = null; } if (cb) cb(!!(o && o.ok)); })
+        .catch(function(){ if (cb) cb(false); });
+    } catch(e){ if (cb) cb(false); }
+  }
+
+  function syncClock(s){
+    var m = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})$/.exec(String(s || ''));
+    if (!m) return;
+    var utc = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]) - KST_OFFSET;
+    var diff = utc - Date.now();
+    if (Math.abs(diff) > 12 * 60 * 60 * 1000) return;   /* 말도 안 되게 크면 무시 */
+    clockOffset = diff;
+  }
+
+  /* ---------- 메타(섹션별 마지막 합의 시각) ---------- */
+  function readMeta(){ var m = readJson(META_KEY); return (m && typeof m === 'object') ? m : {}; }
+  function writeMeta(m){ writeJson(META_KEY, m); }
+
+  function pendingList(){ var p = readJson(PEND_KEY); return Array.isArray(p) ? p : []; }
+  function setPending(arr){ writeJson(PEND_KEY, arr); }
+  function queuePending(names){
+    var p = pendingList();
+    names.forEach(function(n){ if (p.indexOf(n) < 0) p.push(n); });
+    setPending(p);
+  }
+
+  /* ---------- 패드 → 시트 마스터 시딩 ---------- */
+  function masterSeed(){
+    if (seeding) return;
+    seeding = true;
+    var at = nowIso();
+    var meta = readMeta();
+    var body = { action: 'sync_push', client: 'pad', master: true, sections: {} };
+    SECTIONS.forEach(function(n){
+      body.sections[n] = { data: localOf(n), updatedAt: at };
+      meta[n] = at;
+    });
+    writeMeta(meta);
+    post(body, function(ok){
+      seeding = false;
+      if (ok){
+        try { store.set(SEED_KEY, at); } catch(e){}
+        setPending([]);
+      } else {
+        queuePending(SECTIONS.slice());
+      }
+    });
+  }
+
+  /* ---------- 패드 변경 → 시트로 올리기 ---------- */
+  function push(names){
+    names = (names || []).filter(function(n){ return SECTIONS.indexOf(n) >= 0; });
+    if (!names.length) return;
+    lastLocalMs = Date.now();
+    var u = sheetUrl();
+    if (!u) return;
+    if (legacy) { queuePending(names); return; }
+    var at = nowIso();
+    var meta = readMeta();
+    var body = { action: 'sync_push', client: 'pad', sections: {} };
+    names.forEach(function(n){
+      body.sections[n] = { data: localOf(n), updatedAt: at };
+      meta[n] = at;
+    });
+    writeMeta(meta);
+    post(body, function(ok){ if (!ok) queuePending(names); });
+  }
+
+  /* ---------- 폰에서 바뀐 것이 확실할 때만 반영 ---------- */
+  function canApplyQuietly(){
+    try {
+      if (document.visibilityState === 'hidden') return false;
+      var modals = [$('modal'), $('histModal'), $('pinModal')];
+      for (var i = 0; i < modals.length; i++){
+        if (modals[i] && !modals[i].hidden) return false;
+      }
+      var ae = document.activeElement;
+      if (ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName)) return false;
+      if (typeof draft !== 'undefined' && draft) return false;   /* 설정 편집 중 */
+      if (Date.now() - lastLocalMs < 6000) return false;         /* 방금 패드에서 바꿈 */
+    } catch(e){ return false; }
+    return true;
+  }
+
+  function handle(o){
+    if (!o){ return; }
+    if (o.ok !== true){ return; }
+    if (o.serverTime) syncClock(o.serverTime);
+    if (!o.state){ legacy = true; return; }   /* 아직 새 스크립트로 배포 전 */
+    legacy = false;
+
+    /* 1) 첫 통신 — 패드가 정본이므로 통째로 시트에 올린다. */
+    if (!store.get(SEED_KEY)){ masterSeed(); return; }
+
+    var meta = readMeta();
+    var applyNames = [], refill = [], remoteAt = {};
+
+    SECTIONS.forEach(function(name){
+      var sec = (o.state && o.state[name]) || {};
+      var v = validate(name, sec.data);
+      var rAt = parseMs(sec.updatedAt);
+      var lAt = parseMs(meta[name]);
+      if (!v){
+        if (!sec.data) refill.push(name);        /* 시트가 비어 있음 → 패드 값으로 채운다 */
+        return;
+      }
+      if (!meta[name]){ refill.push(name); return; }   /* 패드가 아직 정한 적 없으면 패드 우선 */
+      if (name === 'checks' && String(sec.data.date) !== dayKey()) return;   /* 오늘 것이 아니면 비교하지 않음 */
+      if (rAt > lAt){ applyNames.push(name); remoteAt[name] = sec.updatedAt; }
+      else if (rAt > 0 && rAt < lAt){ refill.push(name); }   /* 시트가 뒤처짐 → 패드 값으로 다시 올린다 */
+    });
+
+    var applied = false;
+    if (applyNames.length && canApplyQuietly()){
+      var plan = applyNames.map(function(name){ return { name: name, data: o.state[name].data }; });
+      /* 한 번에 검증 → 문제 없으면 스냅샷 후 반영 */
+      var okPlan = plan.every(function(p){ return !!validate(p.name, p.data); });
+      if (okPlan){
+        snapshotBeforeApply();
+        plan.forEach(function(p){
+          if (applySection(p.name)(p.data)){
+            meta[p.name] = remoteAt[p.name];
+            applied = true;
+          }
+        });
+        writeMeta(meta);
+        if (applied){
+          rerender();
+          toast('폰에서 바뀐 내용을 화면에 반영했어요 📱');
+        }
+      }
+    }
+
+    writeMeta(meta);
+    if (refill.length) push(refill);
+  }
+
+  function flushPending(){
+    var p = pendingList();
+    if (!p.length || legacy || !sheetUrl()) return;
+    setPending([]);
+    push(p);
+  }
+
+  function pull(force){
+    if (!sheetUrl()) return;
+    if (!force && !canApplyQuietly()) return;
+    if (busy) return;
+    if (Date.now() - lastPullMs < 4000) return;
+    lastPullMs = Date.now();
+    requestState(function(o){
+      try { handle(o); } catch(e){}
+      try { flushPending(); } catch(e){}
+    });
+  }
+
+  function boot(){
+    if (booted) return;
+    booted = true;
+    backupPreSync();
+    if (!sheetUrl()) return;
+    setTimeout(function(){ pull(true); }, 1500);
+    setInterval(function(){ pull(false); }, PULL_MS);
+    document.addEventListener('visibilitychange', function(){
+      if (document.visibilityState === 'visible') setTimeout(function(){ pull(false); }, 900);
+    });
+  }
+
+  return {
+    boot: boot,
+    pull: pull,
+    push: push,
+    /* 필요할 때 콘솔에서: Sync.reseed() — 패드 값을 시트의 정본으로 다시 올린다 */
+    reseed: function(){ try { store.del(SEED_KEY); } catch(e){} masterSeed(); },
+    status: function(){
+      return { url: sheetUrl(), seed: store.get(SEED_KEY), legacy: legacy,
+               meta: readMeta(), pending: pendingList(), clockOffset: clockOffset };
+    }
+  };
+})();
+
+/* 동기화 백업에서 되돌리기 — 콘솔에서 wdashRestoreBackup() */
+window.wdashRestoreBackup = function(which){
+  var key = (which === 'apply') ? 'wdash.backup.before_apply_v1' : 'wdash.backup.pre_sync_v1';
+  var snap = null;
+  try { snap = JSON.parse(store.get(key) || 'null'); } catch(e){ snap = null; }
+  if (which === 'apply' && Array.isArray(snap)) snap = snap[snap.length - 1];
+  if (!snap || !snap.keys) return '백업이 없어요';
+  Object.keys(snap.keys).forEach(function(k){ try { store.set(k, snap.keys[k]); } catch(e){} });
+  location.reload();
+  return '복원했어요: ' + key;
+};
+
 function loadPhraseOffset(){
   try {
     const o = JSON.parse(store.get(KEY.phrase) || 'null');
@@ -1957,6 +2417,7 @@ function toggleTask(kidId, sec, idx){
 
   postSheet(kidId);
   if (!$('histModal').hidden) renderHistBody();
+  try { Sync.push(['checks', 'history']); } catch(e){}
 }
 
 /* ---------- 축하 소리 (Web Audio, 외부 파일 없음) ----------
@@ -2480,6 +2941,7 @@ function saveSettings(){
   if (!$('histModal').hidden){ renderHistKidTabs(); renderHistViewTabs(); renderHistBody(); }
   toast('설정을 저장했어요 ✨');
   state.kids.forEach(function(k){ postSheet(k.id); });
+  try { Sync.push(['settings', 'checks', 'history']); } catch(e){}
 }
 
 function resetDraftKid(){
@@ -2783,6 +3245,7 @@ function approveToday(kidId){
   updateFoot(kstNow());
   if (!$('histModal').hidden) renderHistBody();
   postSheet(kidId);
+  try { Sync.push(['stamps']); } catch(e){}
 }
 
 /* 부모님이 잘못 찍었을 때만 되돌린다. */
@@ -2795,6 +3258,7 @@ function undoTodayStamp(kidId){
     updateFoot(kstNow());
     if (!$('histModal').hidden) renderHistBody();
     postSheet(kidId);
+    try { Sync.push(['stamps']); } catch(e){}
   } else {
     toast('취소할 오늘 도장이 없어요');
   }
@@ -2846,6 +3310,7 @@ function resetForNewDay(){
   renderTabs();
   renderKid();
   if (!$('histModal').hidden){ renderHistViewTabs(); renderHistBody(); }
+  try { Sync.push(['checks']); } catch(e){}
 }
 
 function tick(){
@@ -3011,6 +3476,7 @@ function bindEvents(){
             updateFoot(kstNow());
             renderHistBody();
             postSheet(k.id);
+            try { Sync.push(['stamps']); } catch(e){}
           }
         });
       }
@@ -3111,6 +3577,7 @@ function init(){
   tick();
   setInterval(tick, 1000);
   keepAwake();
+  try { Sync.boot(); } catch(e){}
 }
 
 if (document.readyState === 'loading'){
