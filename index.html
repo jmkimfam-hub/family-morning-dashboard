@@ -3615,7 +3615,37 @@ function init(){
   tick();
   setInterval(tick, 1000);
   keepAwake();
+  setupAutoReload();
   try { Sync.boot(); } catch(e){}
+}
+
+function setupAutoReload(){
+  const loadedAt = Date.now();
+  let lastTouchAt = Date.now();
+  const RELOAD_AFTER_MS = 60 * 60 * 1000;
+  const IDLE_GRACE_MS = 10 * 60 * 1000;
+
+  function bump(){ lastTouchAt = Date.now(); }
+  ['pointerdown', 'touchstart', 'keydown', 'scroll'].forEach(function(ev){
+    document.addEventListener(ev, bump, { passive: true });
+  });
+
+  function anyModalOpen(){
+    return ['modal', 'histModal', 'pinModal'].some(function(id){
+      const el = $(id);
+      return el && !el.hidden;
+    });
+  }
+
+  setInterval(function(){
+    if (document.visibilityState !== 'visible') return;
+    if (anyModalOpen()) return;
+    const now = Date.now();
+    if (now - loadedAt < RELOAD_AFTER_MS) return;
+    if (now - lastTouchAt < IDLE_GRACE_MS) return;
+    if (navigator.onLine === false) return;
+    window.location.reload();
+  }, 60 * 1000);
 }
 
 if (document.readyState === 'loading'){
