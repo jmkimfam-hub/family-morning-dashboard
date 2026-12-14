@@ -799,6 +799,10 @@ body{
         <input type="text" id="setSheetUrl" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://script.google.com/macros/s/.../exec">
       </div>
       <p class="set-note">웹 앱 주소를 넣으면 하루 기록·도장이 구글 시트에도 쌓이고, 폰(피클 미니앱)과 할 일·체크·도장이 함께 맞춰져요. 패드 화면이 기준이 되고, 폰에서 바꾼 내용은 바뀐 시각이 더 새로울 때만 받아요. 비워 두면 패드에만 저장됩니다.</p>
+      <div class="set-row" id="restoreRow" hidden style="margin-top:6px">
+        <button class="mini-btn" id="restoreBtn" type="button">🛟 동기화 전 백업으로 되돌리기</button>
+      </div>
+      <p class="set-note" id="restoreNote">동기화를 켜기 직전의 패드 기록(할 일·체크·도장·기록)을 그대로 되돌려요. 한 번 누르면 확인, 한 번 더 누르면 되돌립니다.</p>
     </div>
     <div class="modal-actions">
       <button class="btn danger" id="resetBtn" type="button">기본값으로</button>
@@ -1934,6 +1938,9 @@ var Sync = (function(){
     boot: boot,
     pull: pull,
     push: push,
+    snapshot: snapshotBeforeApply,
+    clearSyncMeta: function(){ try { store.del(META_KEY); store.del(SEED_KEY); store.del(PEND_KEY); } catch(e){} },
+    hasBackup: function(){ return !!store.get(BACKUP_KEY); },
     /* 필요할 때 콘솔에서: Sync.reseed() — 패드 값을 시트의 정본으로 다시 올린다 */
     reseed: function(){ try { store.del(SEED_KEY); } catch(e){} masterSeed(); },
     status: function(){
@@ -1954,6 +1961,31 @@ window.wdashRestoreBackup = function(which){
   location.reload();
   return '복원했어요: ' + key;
 };
+
+/* 동기화 전 백업으로 되돌리기 — 설정 모달에서 두 번 눌러 확인한다.
+   (되돌리기 직전 상태도 백업에 남기고, 동기화 표시를 지워 되돌린 값을 다시 시트의 기준으로 올린다) */
+let restoreArmMs = 0;
+function requestRestore(){
+  const raw = store.get('wdash.backup.pre_sync_v1');
+  if (!raw) { toast('되돌릴 백업이 없어요'); return; }
+  const note = $('restoreNote');
+  if (Date.now() - restoreArmMs > 7000){
+    restoreArmMs = Date.now();
+    if (note) note.textContent = '한 번 더 누르면 바로 되돌립니다. (되돌리기 직전 상태도 백업에 남겨요)';
+    return;
+  }
+  restoreArmMs = 0;
+  let snap = null;
+  try { snap = JSON.parse(raw); } catch(e){ snap = null; }
+  if (!snap || !snap.keys) { toast('백업이 손상됐어요'); return; }
+  try { Sync.snapshot(); } catch(e){}
+  Object.keys(snap.keys).forEach(function(k){
+    if (k.indexOf('wdash.') === 0) store.set(k, snap.keys[k]);
+  });
+  try { Sync.clearSyncMeta(); } catch(e){}
+  if (note) note.textContent = '되돌렸어요. 화면을 새로 고칩니다…';
+  try { location.reload(); } catch(e){}
+}
 
 function loadPhraseOffset(){
   try {
@@ -2765,6 +2797,8 @@ function openSettings(){
   if (su) su.value = state.sheetUrl || '';
   const pinIn = $('setPin');
   if (pinIn) pinIn.value = state.pin || '';
+  const rr = $('restoreRow');
+  if (rr) rr.hidden = !store.get('wdash.backup.pre_sync_v1');
   $('modal').hidden = false;
 }
 
@@ -3383,6 +3417,8 @@ function bindEvents(){
   if (saveBtn) saveBtn.addEventListener('click', requestSaveSettings);
   const resetBtn = $('resetBtn');
   if (resetBtn) resetBtn.addEventListener('click', resetDraftKid);
+  const restoreBtn = $('restoreBtn');
+  if (restoreBtn) restoreBtn.addEventListener('click', requestRestore);
 
   const setTasks = $('setTasks');
   if (setTasks){
